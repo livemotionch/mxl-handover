@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 
 using namespace mxl_handover;
@@ -138,7 +139,64 @@ TEST_CASE("standby only when asked and someone writes")
 {
     CHECK(Handover::decide(false, true, "f") == Start::active);
     CHECK(Handover::decide(true, false, "f") == Start::active);
+    CHECK(Handover::decide(true, false, "f") == Start::active);
     CHECK(Handover::decide(true, true, "f") == Start::standby);
+}
+
+TEST_CASE("presence sees the other process")
+{
+    auto dir = std::filesystem::temp_directory_path() / ("mxl-handover-presence-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    auto a = std::make_unique<Presence>();
+    CHECK(!a->claim(dir.string()));  // alone (and the directory made)
+    CHECK(a->held());
+    auto b = std::make_unique<Presence>();
+    CHECK(b->claim(dir.string()));  // another open file: as another process
+    a.reset();
+    Presence c;
+    CHECK(c.claim(dir.string()));  // b still there
+    b.reset();
+    {
+        Presence d;
+        CHECK(d.claim(dir.string()));  // c still there
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("start: standby only when another process of the instance runs")
+{
+    auto dir = std::filesystem::temp_directory_path() / ("mxl-handover-start-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    ::setenv(env, "standby", 1);
+    {
+        Presence alone;
+        CHECK(Handover::start((dir / "config").string(), (dir / "domain").string(), alone) == Start::active);
+        Presence second;
+        CHECK(Handover::start((dir / "config").string(), (dir / "domain").string(), second) == Start::standby);
+    }
+    ::unsetenv(env);
+    Presence p;
+    CHECK(Handover::start((dir / "config").string(), (dir / "domain").string(), p) == Start::active);  // not asked
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("any_writer finds a written flow")
+{
+    auto dir = std::filesystem::temp_directory_path() / ("mxl-handover-any-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    CHECK(!any_writer(dir.string()));
+    std::string const flow = "5f0a2c4e-0000-4000-8000-000000000002";
+    std::filesystem::create_directories(dir / (flow + ".mxl-flow"));
+    std::filesystem::create_directories(dir / "other");
+    auto data = dir / (flow + ".mxl-flow") / "data";
+    std::ofstream{data} << "x";
+    CHECK(!any_writer(dir.string()));
+    int fd = ::open(data.c_str(), O_RDWR);
+    REQUIRE(fd >= 0);
+    REQUIRE(::flock(fd, LOCK_SH | LOCK_NB) == 0);
+    CHECK(any_writer(dir.string()));
+    ::close(fd);
+    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("other_writer sees the shared lock")

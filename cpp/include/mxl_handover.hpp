@@ -7,7 +7,7 @@
 // the version line below. SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Livemotion
 //
-// mxl-handover C++ 0.2.0
+// mxl-handover C++ 0.3.0
 //
 // A new version of a function starts next to the running one as a standby
 // (LM_HANDOVER=standby): it opens the same output flows (MXL lets several
@@ -25,8 +25,9 @@
 // Function: its snapshot as JSON text (your JSON library), taken under the
 // freeze; loading it; whether something moves; registering in NMOS.
 //
-//   // start-up, before opening your output flows:
-//   mxl_handover::Handover handover{mxl_handover::Handover::at_start(outputDomain, pgmFlowId)};
+//   // start-up, first thing (before opening any flow); keep `presence` for the whole run:
+//   mxl_handover::Presence presence;
+//   mxl_handover::Handover handover{mxl_handover::Handover::start(stateDir, outputDomain, presence)};
 //   if (!handover.is_standby()) nmos.startRegistration();
 //
 //   // the HTTP handler, first thing:
@@ -51,6 +52,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -59,6 +61,7 @@
 #include <utility>
 #include <vector>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -98,6 +101,84 @@ inline bool other_writer(std::string const& domain, std::string const& flowId)
     return held;
 }
 
+// Another process writes any flow in `domain` (see other_writer).
+inline bool any_writer(std::string const& domain)
+{
+    DIR* dir = ::opendir(domain.c_str());
+    if (dir == nullptr)
+    {
+        return false;
+    }
+    bool found = false;
+    std::string_view const suffix = ".mxl-flow";
+    while (dirent* e = ::readdir(dir))
+    {
+        std::string_view name{e->d_name};
+        if (name.size() > suffix.size() && name.substr(name.size() - suffix.size()) == suffix &&
+            other_writer(domain, std::string{name.substr(0, name.size() - suffix.size())}))
+        {
+            found = true;
+            break;
+        }
+    }
+    ::closedir(dir);
+    return found;
+}
+
+// The presence lock's file in a state directory.
+inline constexpr char const* presence_file = ".mxl-handover.lock";
+
+// This process's presence: a shared lock on presence_file in the
+// instance's state directory, held as long as this object lives (keep it
+// for the whole run). A standby sees the running process by it.
+class Presence
+{
+public:
+    Presence() = default;
+    Presence(Presence const&) = delete;
+    Presence& operator=(Presence const&) = delete;
+    ~Presence()
+    {
+        if (fd_ >= 0)
+        {
+            ::close(fd_);
+        }
+    }
+
+    // Takes the presence lock in `stateDir`; true when another process held
+    // it already. On an error (logged) it holds nothing and answers false.
+    bool claim(std::string const& stateDir)
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(stateDir, ec);
+        std::string const path = stateDir + "/" + presence_file;
+        int const fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0664);
+        if (fd < 0)
+        {
+            logger()(true, "handover: no presence lock " + path);
+            return false;
+        }
+        bool const alone = ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+        if (::flock(fd, LOCK_SH | LOCK_NB) != 0)
+        {
+            logger()(true, "handover: no presence lock " + path);
+            ::close(fd);
+            return false;
+        }
+        if (fd_ >= 0)
+        {
+            ::close(fd_);
+        }
+        fd_ = fd;
+        return !alone;
+    }
+
+    [[nodiscard]] bool held() const { return fd_ >= 0; }
+
+private:
+    int fd_ = -1;
+};
+
 enum class Start
 {
     active,
@@ -121,16 +202,32 @@ public:
     Handover(Handover const&) = delete;
     Handover& operator=(Handover const&) = delete;
 
-    // What a function starts as: a standby when LM_HANDOVER=standby and
-    // another process writes flowId (one of its output flows) in its output
-    // domain; else active (logged when standby was asked).
+    // What a function starts as (call it first thing, before opening any
+    // flow; `presence` takes this process's presence lock: keep it for the
+    // whole run): a standby when LM_HANDOVER=standby and another process of
+    // this instance runs: it holds the presence lock in the instance's state
+    // directory `stateDir` (its volume, shared by both versions), or (a
+    // version without the lock) writes any flow in `outputDomain`. Else
+    // active (logged when standby was asked): after a reboot, or when the
+    // old process is gone.
+    static Start start(std::string const& stateDir, std::string const& outputDomain, Presence& presence)
+    {
+        char const* v = std::getenv(env);
+        bool const asked = v != nullptr && std::string_view{v} == "standby";
+        bool const present = presence.claim(stateDir);
+        return decide(asked, present || any_writer(outputDomain), "in " + stateDir);
+    }
+
+    // start() by one output flow only (0.1, 0.2): misses a running process
+    // that writes another flow (e.g. another format). Use start().
+    [[deprecated("use Handover::start: the presence lock does not depend on flow ids")]]
     static Start at_start(std::string const& outputDomain, std::string const& flowId)
     {
         char const* v = std::getenv(env);
-        return decide(v != nullptr && std::string_view{v} == "standby", other_writer(outputDomain, flowId), flowId);
+        return decide(v != nullptr && std::string_view{v} == "standby", other_writer(outputDomain, flowId), "writing flow " + flowId);
     }
 
-    static Start decide(bool asked, bool other, std::string const& flowId)
+    static Start decide(bool asked, bool other, std::string const& what)
     {
         if (!asked)
         {
@@ -138,7 +235,7 @@ public:
         }
         if (!other)
         {
-            logger()(true, std::string{env} + "=standby, but nobody else writes flow " + flowId + ": starting active");
+            logger()(true, std::string{env} + "=standby, but no other process of this function runs (" + what + "): starting active");
             return Start::active;
         }
         logger()(false, "standby: taking over from the process that writes these flows when told to");

@@ -22,7 +22,7 @@
 //!
 //! `POST …/abort` undoes either side. A standby started while nobody else
 //! writes its flows (after a reboot, or when the old one is gone) is active
-//! at once ([`Handover::at_start`]): the env stays on its container.
+//! at once ([`Handover::start`]): the env stays on its container.
 //!
 //! What this crate does: the state machine ([`Handover`]), the start-up
 //! check ([`other_writer`]), the routes ([`router`]) and the control guard
@@ -98,20 +98,45 @@ impl Handover {
         h
     }
 
-    /// What a function starts as: a standby when `LM_HANDOVER=standby` and
-    /// another process writes `flow` (one of its output flows) in its
-    /// output domain `domain`; else active (logged when standby was asked).
-    pub fn at_start(domain: &Path, flow: uuid::Uuid) -> Handover {
+    /// What a function starts as, and its presence (keep it for the whole
+    /// run; call this first thing, before opening any flow): a standby when
+    /// `LM_HANDOVER=standby` and another process of this instance runs: it
+    /// holds the presence lock in the instance's state directory
+    /// `state_dir` (its volume, shared by both versions), or (a version
+    /// without the lock) writes any flow in the output domain
+    /// `output_domain`. Else active (logged when standby was asked): after
+    /// a reboot, or when the old process is gone.
+    pub fn start(state_dir: &Path, output_domain: &Path) -> std::io::Result<(Handover, Presence)> {
         let asked = std::env::var(ENV).is_ok_and(|v| v == "standby");
-        Handover::decide(asked, other_writer(domain, flow), flow)
+        let (presence, present) = Presence::claim(state_dir)?;
+        let other = present || any_writer(output_domain);
+        Ok((
+            Handover::decide(asked, other, &format!("in {}", state_dir.display())),
+            presence,
+        ))
     }
 
-    fn decide(asked: bool, other: bool, flow: uuid::Uuid) -> Handover {
+    /// [`Handover::start`] by one output flow only (0.1, 0.2): misses a
+    /// running process that writes another flow (e.g. another format).
+    #[deprecated(
+        since = "0.3.0",
+        note = "use Handover::start: the presence lock does not depend on flow ids"
+    )]
+    pub fn at_start(domain: &Path, flow: uuid::Uuid) -> Handover {
+        let asked = std::env::var(ENV).is_ok_and(|v| v == "standby");
+        Handover::decide(
+            asked,
+            other_writer(domain, flow),
+            &format!("writing flow {flow}"),
+        )
+    }
+
+    fn decide(asked: bool, other: bool, what: &str) -> Handover {
         if !asked {
             return Handover::active();
         }
         if !other {
-            tracing::warn!("{ENV}=standby, but nobody else writes flow {flow}: starting active");
+            tracing::warn!("{ENV}=standby, but no other process of this function runs ({what}): starting active");
             return Handover::active();
         }
         tracing::info!(
@@ -232,6 +257,52 @@ impl Handover {
     }
 }
 
+/// The presence lock's file in a state directory.
+pub const PRESENCE_FILE: &str = ".mxl-handover.lock";
+
+/// This process's presence: a shared lock on [`PRESENCE_FILE`] in the
+/// instance's state directory, held as long as this value lives (keep it
+/// for the whole run). A standby sees the running process by it.
+pub struct Presence {
+    _file: std::fs::File,
+}
+
+impl Presence {
+    /// Takes the presence lock; also answers whether another process
+    /// held it already.
+    pub fn claim(state_dir: &Path) -> std::io::Result<(Presence, bool)> {
+        use std::os::unix::io::AsRawFd;
+        std::fs::create_dir_all(state_dir)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(state_dir.join(PRESENCE_FILE))?;
+        let fd = file.as_raw_fd();
+        // SAFETY: locks on our own descriptor, given up when it closes.
+        let alone = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        if unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((Presence { _file: file }, !alone))
+    }
+}
+
+/// Another process writes any flow in `domain` (see [`other_writer`]).
+pub fn any_writer(domain: &Path) -> bool {
+    let Ok(dir) = std::fs::read_dir(domain) else {
+        return false;
+    };
+    dir.flatten().any(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        name.strip_suffix(".mxl-flow")
+            .and_then(|id| id.parse::<uuid::Uuid>().ok())
+            .is_some_and(|id| other_writer(domain, id))
+    })
+}
+
 /// Another process writes flow `flow` of domain `domain`: it holds the
 /// shared lock libmxl's writers take on the flow's `data` file (readers
 /// take none). No flow: nobody. Call it before opening the flow yourself.
@@ -308,14 +379,58 @@ mod tests {
     }
 
     #[test]
-    fn standby_only_when_asked_and_someone_writes() {
-        let f = uuid::Uuid::new_v4();
-        assert!(!Handover::decide(false, true, f).is_standby());
+    fn standby_only_when_asked_and_someone_runs() {
+        assert!(!Handover::decide(false, true, "").is_standby());
         assert!(
-            !Handover::decide(true, false, f).is_standby(),
+            !Handover::decide(true, false, "").is_standby(),
             "nobody to take over from"
         );
-        assert!(Handover::decide(true, true, f).is_standby());
+        assert!(Handover::decide(true, true, "").is_standby());
+    }
+
+    #[test]
+    fn presence_sees_the_other_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, others) = Presence::claim(dir.path()).unwrap();
+        assert!(!others, "alone");
+        let (b, others) = Presence::claim(dir.path()).unwrap();
+        assert!(
+            others,
+            "b sees a's presence (another open file: as another process)"
+        );
+        drop(a);
+        let (c, others) = Presence::claim(dir.path()).unwrap();
+        assert!(others, "b still there");
+        drop(b);
+        drop(c);
+        let (_d, others) = Presence::claim(dir.path()).unwrap();
+        assert!(
+            !others,
+            "all gone: a restart after the handover starts active"
+        );
+    }
+
+    #[test]
+    fn any_writer_finds_a_written_flow() {
+        use std::os::unix::io::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!any_writer(dir.path()));
+        let flow = uuid::Uuid::new_v4();
+        let fdir = dir.path().join(format!("{flow}.mxl-flow"));
+        std::fs::create_dir_all(&fdir).unwrap();
+        std::fs::write(fdir.join("data"), b"x").unwrap();
+        std::fs::create_dir_all(dir.path().join("not-a-flow")).unwrap();
+        assert!(!any_writer(dir.path()));
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fdir.join("data"))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+            0
+        );
+        assert!(any_writer(dir.path()));
     }
 
     #[test]

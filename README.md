@@ -11,9 +11,13 @@ a Rust crate, and the same as one C++ header ([C++](#c)). The crate:
 
 - `Handover`: which grains this process writes (standby, active,
   releasing, released), the freeze, whether it keeps its state and flows;
-- `Handover::at_start`: a standby (`LM_HANDOVER=standby`) only while
-  another process writes its flows (libmxl writers hold a shared `flock` on
-  a flow's `data` file);
+- `Handover::start` and `Presence`: every process of an instance holds a
+  shared lock on `.mxl-handover.lock` in its state directory (the instance's
+  volume, shared by both versions); a process started with
+  `LM_HANDOVER=standby` is a standby only while another one holds it (or, a
+  version without the lock, writes any flow in its output domain: libmxl
+  writers hold a shared `flock` on a flow's `data` file). Alone (after a
+  reboot, or when the old one is gone) it starts active;
 - `router`: `GET /api/v1/handover` and `freeze`, `load`, `release`,
   `activate`, `register`, `abort` (axum 0.8);
 - `guard`: middleware answering 503 to control while a standby, frozen or
@@ -22,8 +26,9 @@ a Rust crate, and the same as one C++ header ([C++](#c)). The crate:
 ## Using it
 
 ```rust
-// Start-up, before opening the output flows yourself:
-let handover = Arc::new(mxl_handover::Handover::at_start(&output_domain, pgm_flow_id));
+// Start-up, first thing (before opening any flow); keep `presence` alive for the whole run:
+let (handover, presence) = mxl_handover::Handover::start(&state_dir, &output_domain)?;
+let handover = Arc::new(handover);
 if !handover.is_standby() { node.start_registration(); }
 
 // Routes and guard:
@@ -58,7 +63,8 @@ whatever server the function has; the function's snapshot is JSON text made
 with its own JSON library.
 
 ```cpp
-mxl_handover::Handover handover{mxl_handover::Handover::at_start(outputDomain, pgmFlowId)};
+mxl_handover::Presence presence;  // keep it for the whole run
+mxl_handover::Handover handover{mxl_handover::Handover::start(stateDir, outputDomain, presence)};
 
 // in the HTTP handler, before your routes:
 if (auto r = mxl_handover::guard(handover, req.method, req.path); r.handled) return reply(r);
