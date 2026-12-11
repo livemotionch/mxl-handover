@@ -1,0 +1,26 @@
+[package]
+name = "mxl-handover"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+authors = ["Livemotion"]
+description = "Updates without interruption for MXL media functions: a new version takes over a running one's flows at a grain"
+repository = "https://github.com/livemotionch/mxl-handover"
+readme = "README.md"
+publish = false
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["json", "tokio"] }
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+uuid = "1.23"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tokio = { version = "1.52", features = ["macros", "rt"] }
+tower = { version = "0.5", features = ["util"] }
+uuid = { version = "1.23", features = ["v4"] }
