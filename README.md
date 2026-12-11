@@ -6,7 +6,8 @@ output flows at an agreed grain. Consumers keep reading the same flows and
 never miss a grain.
 
 The contract (the orchestrator's side, the API, the rules) is lm-mxl-stack's
-`docs/function-handover.md`. This crate is the function's side of it in Rust:
+`docs/function-handover.md`. This repository is the function's side of it:
+a Rust crate, and the same as one C++ header ([C++](#c)). The crate:
 
 - `Handover`: which grains this process writes (standby, active,
   releasing, released), the freeze, whether it keeps its state and flows;
@@ -46,5 +47,28 @@ and rate, `busy()` (something moves: a freeze waits), `snapshot(freeze)`
 (the state, taken under the lock that guards control, `freeze()` called
 while holding it), `load(snapshot)` (async; may read files) and
 `register()`.
+
+## C++
+
+`cpp/include/mxl_handover.hpp` is the same in one header (C++17, no
+dependencies): vendor it (copy it to your `third_party/`, keep its version
+line). It doesn't bring an HTTP server or a JSON library: `handle()` and
+`guard()` take method, path and body and answer status and JSON, so they fit
+whatever server the function has; the function's snapshot is JSON text made
+with its own JSON library.
+
+```cpp
+mxl_handover::Handover handover{mxl_handover::Handover::at_start(outputDomain, pgmFlowId)};
+
+// in the HTTP handler, before your routes:
+if (auto r = mxl_handover::guard(handover, req.method, req.path); r.handled) return reply(r);
+if (auto r = mxl_handover::handle(handover, myFunction, req.method, req.path, req.body); r.handled) return reply(r);
+```
+
+`myFunction` implements `mxl_handover::Function` (`version`, `grain_index`,
+`grain_rate`, `busy`, `snapshot(freeze, busy)`, `load`, `register_nmos`);
+the engine and shutdown use the same calls as in Rust. The header's top
+comment has the whole recipe. Its tests: `cmake -S cpp -B build && cmake
+--build build && ctest --test-dir build`.
 
 Used by lm-mxl-mixer (from 2.8.2). Licence: MIT OR Apache-2.0.
